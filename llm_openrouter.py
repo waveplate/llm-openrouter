@@ -12,11 +12,19 @@ import httpx
 
 def get_openrouter_models(skip_cache=False):
     models = fetch_cached_json(
-        url="https://openrouter.ai/api/v1/models",
+        url="https://openrouter.ai/api/v1/models?output_modalities=text,speech,audio",
         path=llm.user_dir() / "openrouter_models.json",
         cache_timeout=0 if skip_cache else 3600,
     )["data"]
-    return models
+    # Filter text models by structured_outputs
+    filtered = []
+    for model in models:
+        output_modalities = model.get("architecture", {}).get("output_modalities", [])
+        if "text" in output_modalities:
+            if not has_parameter(model, "structured_outputs"):
+                continue
+        filtered.append(model)
+    return filtered
 
 
 def get_model_ids(skip_cache=False):
@@ -33,7 +41,7 @@ def get_supports_images(model_definition):
 def has_parameter(model_definition, parameter):
     try:
         return parameter in model_definition["supported_parameters"]
-    except KeyError:
+    except (KeyError, TypeError):
         return False
 
 
@@ -120,6 +128,71 @@ class OpenRouterAsyncChat(_mixin, AsyncChat):
         return "OpenRouter: {}".format(self.model_id)
 
 
+class OpenRouterSpeech(llm.Model):
+    needs_key = "openrouter"
+    key_env_var = "OPENROUTER_KEY"
+
+    class Options(llm.Options):
+        voice: Optional[str] = Field(
+            description="Voice to use for TTS",
+            default="alloy",
+        )
+
+    def __init__(self, model_id, model_name, headers=None):
+        self.model_id = model_id
+        self.model_name = model_name
+        self.headers = headers or {}
+
+    def execute(self, prompt, stream, response, outputs):
+        key = self.get_key(prompt.key)
+        headers = {"Authorization": f"Bearer {key}", **self.headers}
+        with httpx.Client() as client:
+            res = client.post(
+                "https://openrouter.ai/api/v1/audio/speech",
+                headers=headers,
+                json={
+                    "model": self.model_name,
+                    "input": prompt.prompt,
+                    "voice": prompt.options.voice,
+                },
+                timeout=None,
+            )
+            res.raise_for_status()
+            audio_content = res.content
+
+        response.attachments.append(
+            llm.Attachment(content=audio_content, type="audio/mpeg")
+        )
+        yield ""
+
+    def __str__(self):
+        return "OpenRouter Audio: {}".format(self.model_id)
+
+
+class OpenRouterAsyncSpeech(OpenRouterSpeech):
+    async def execute(self, prompt, stream, response, outputs):
+        key = self.get_key(prompt.key)
+        headers = {"Authorization": f"Bearer {key}", **self.headers}
+        async with httpx.AsyncClient() as client:
+            res = await client.post(
+                "https://openrouter.ai/api/v1/audio/speech",
+                headers=headers,
+                json={
+                    "model": self.model_name,
+                    "input": prompt.prompt,
+                    "voice": prompt.options.voice,
+                },
+                timeout=None,
+            )
+            res.raise_for_status()
+            audio_content = res.content
+
+        response.attachments.append(
+            llm.Attachment(content=audio_content, type="audio/mpeg")
+        )
+        yield ""
+
+
 @llm.hookimpl
 def register_models(register):
     # Only do this if the openrouter key is set
@@ -127,20 +200,37 @@ def register_models(register):
     if not key:
         return
     for model_definition in get_openrouter_models():
-        supports_images = get_supports_images(model_definition)
-        kwargs = dict(
-            model_id="openrouter/{}".format(model_definition["id"]),
-            model_name=model_definition["id"],
-            vision=supports_images,
-            supports_schema=has_parameter(model_definition, "structured_outputs"),
-            supports_tools=has_parameter(model_definition, "tools"),
-            api_base="https://openrouter.ai/api/v1",
-            headers={"HTTP-Referer": "https://llm.datasette.io/", "X-Title": "LLM"},
+        output_modalities = (
+            model_definition.get("architecture", {}).get("output_modalities", [])
         )
-        register(
-            OpenRouterChat(**kwargs),
-            OpenRouterAsyncChat(**kwargs),
-        )
+
+        if "speech" in output_modalities:
+            kwargs = dict(
+                model_id="openrouter/{}".format(model_definition["id"]),
+                model_name=model_definition["id"],
+                headers={"HTTP-Referer": "https://llm.datasette.io/", "X-Title": "LLM"},
+            )
+            register(
+                OpenRouterSpeech(**kwargs),
+                OpenRouterAsyncSpeech(**kwargs),
+            )
+
+        if "text" in output_modalities:
+            supports_images = get_supports_images(model_definition)
+            kwargs = dict(
+                model_id="openrouter/{}".format(model_definition["id"]),
+                model_name=model_definition["id"],
+                vision=supports_images,
+                supports_schema=has_parameter(model_definition, "structured_outputs"),
+                supports_tools=has_parameter(model_definition, "tools"),
+                api_base="https://openrouter.ai/api/v1",
+                headers={"HTTP-Referer": "https://llm.datasette.io/", "X-Title": "LLM"},
+            )
+            register(
+                OpenRouterChat(**kwargs),
+                OpenRouterAsyncChat(**kwargs),
+            )
+
 
 
 class DownloadError(Exception):
